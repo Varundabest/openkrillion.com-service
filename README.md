@@ -63,6 +63,16 @@ For an optional authenticated manual refresh, set `ADMIN_TOKEN` using `npx wrang
 
 The R2 bucket remains private. Only objects under `assets/` can be served through `/media/assets/...`; puzzle snapshots are not exposed by that route. The build supplies static OG/favicon assets. If using R2 for a share image, upload `public/assets/og.png` to your bucket's `assets/og.png` key with `Content-Type: image/png`.
 
+## Deploy on Vercel
+
+The same Worker code also runs on Vercel. `api/index.mjs` wraps `src/worker.mjs` in a Vercel Function, `vercel.json` serves `public/` from Vercel's CDN and sends every other path to the function, and `src/libsql-d1.mjs` stands in for D1 using a [Turso](https://turso.tech) (libSQL/SQLite) database. The SQL is unchanged, and migrations apply automatically on the first request.
+
+1. Import the repository at [vercel.com/new](https://vercel.com/new). The settings in `vercel.json` are picked up automatically.
+2. In the project's **Storage** tab, add a **Turso** database and connect it to the project. This sets `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN`. (`LIBSQL_URL` / `LIBSQL_AUTH_TOKEN` also work if you create the database yourself.)
+3. Redeploy. `/api/health` should report `"database": true`.
+
+Optional environment variables are the same as on Cloudflare (`REFERENCE_SYNC`, `ADMIN_TOKEN`, `GA4_ID`, `CLARITY_ID`, `BING_VERIFY`, `GSC_VERIFY`). R2 is not used on Vercel, so `/media/...` returns 404 and the static OG image from `public/assets` is used instead. To use your own domain, add it under the project's **Domains** settings and update `src/config.mjs` as described above.
+
 ## Validation
 
 ```sh
