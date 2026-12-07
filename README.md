@@ -68,7 +68,7 @@ The R2 bucket remains private. Only objects under `assets/` can be served throug
 The same Worker code also runs on Vercel. `api/index.mjs` wraps `src/worker.mjs` in a Vercel Function, `vercel.json` serves `public/` from Vercel's CDN and sends every other path to the function, and `src/libsql-d1.mjs` stands in for D1 using a [Turso](https://turso.tech) (libSQL/SQLite) database. The SQL is unchanged, and migrations apply automatically on the first request.
 
 1. Import the repository at [vercel.com/new](https://vercel.com/new). The settings in `vercel.json` are picked up automatically.
-2. In the project's **Storage** tab, add a **Turso** database and connect it to the project. This sets `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN`. (`LIBSQL_URL` / `LIBSQL_AUTH_TOKEN` also work if you create the database yourself.)
+2. In the project's **Storage** tab, add a **Turso** database and connect it to the project. This sets a `*_URL` and `*_TURSO_AUTH_TOKEN` pair (any prefix works; `TURSO_DATABASE` gives `TURSO_DATABASE_URL`). (`LIBSQL_URL` / `LIBSQL_AUTH_TOKEN` also work if you create the database yourself.)
 3. Redeploy. `/api/health` should report `"database": true`.
 
 Optional environment variables are the same as on Cloudflare (`REFERENCE_SYNC`, `ADMIN_TOKEN`, `GA4_ID`, `CLARITY_ID`, `BING_VERIFY`, `GSC_VERIFY`). R2 is not used on Vercel, so `/media/...` returns 404 and the static OG image from `public/assets` is used instead. To use your own domain, add it under the project's **Domains** settings and update `src/config.mjs` as described above.

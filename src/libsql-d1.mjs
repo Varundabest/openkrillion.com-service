@@ -37,11 +37,15 @@ export async function migrate(client, dir = new URL('../migrations/', import.met
 
 let ready;
 // Returns a migrated D1-compatible database, or null when no database is configured.
+// The Vercel Turso integration names variables <PREFIX>_URL and <PREFIX>_TURSO_AUTH_TOKEN,
+// so any prefix is accepted.
 export function databaseFromEnv(env = process.env) {
-  const url = env.TURSO_DATABASE_URL || env.LIBSQL_URL || env.DATABASE_URL_LIBSQL;
+  const find = test => Object.entries(env).find(([k, v]) => v && test(k, v))?.[1];
+  const url = env.TURSO_DATABASE_URL || env.LIBSQL_URL || find((k, v) => k.endsWith('_URL') && /^libsql:\/\//.test(v));
   if (!url) return null;
+  const authToken = env.TURSO_AUTH_TOKEN || env.LIBSQL_AUTH_TOKEN || find(k => k.endsWith('_TURSO_AUTH_TOKEN'));
   ready ??= (async () => {
-    const client = createClient({ url, authToken: env.TURSO_AUTH_TOKEN || env.LIBSQL_AUTH_TOKEN });
+    const client = createClient({ url, authToken });
     await migrate(client);
     return d1FromLibsql(client);
   })().catch(e => { ready = undefined; throw e; });
