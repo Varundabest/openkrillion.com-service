@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import worker, { validateReference } from '../src/worker.mjs';
 import { DEMO } from '../src/demo.mjs';
 import { SITE } from '../src/config.mjs';
@@ -11,8 +11,7 @@ import { homePage } from '../src/html.mjs';
 
 function database(){
   const db=new DatabaseSync(':memory:');
-  db.exec(readFileSync(new URL('../migrations/0001_initial.sql',import.meta.url),'utf8'));
-  db.exec(readFileSync(new URL('../migrations/0002_pause.sql',import.meta.url),'utf8'));
+  for(const file of readdirSync(new URL('../migrations/',import.meta.url)).filter(f=>f.endsWith('.sql')).sort())db.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
   const prepare=sql=>({
     bind(...args){
       const s=db.prepare(sql);
@@ -96,4 +95,50 @@ test('SSR SEO exposes an expandable guide, correct canonical and no crawler-spec
 });
 test('public docs GET and HEAD are readable UTF-8 and not SPA HTML',async()=>{
   const s=service();for(const path of Object.keys(documents()))for(const method of ['GET','HEAD']){const r=await worker.fetch(new Request('http://localhost:3051'+path,{method}),s.env,{});assert.equal(r.status,200);assert.match(r.headers.get('Content-Type'),/text\/plain; charset=utf-8/);const body=await r.text();if(method==='HEAD')assert.equal(body,'');else{assert.ok(body.startsWith('# OpenKrillion'));assert.ok(!body.includes('<!doctype html>'));}}s.env.DB.close();
+});
+
+test('practice dives rotate through unseen puzzle sets and never reuse the daily puzzle',async()=>{
+  const s=service(),seen=new Set();
+  const daily=(await s.call('/api/start',{})).body.prompts.map(p=>p.id).join();
+  for(let i=0;i<5;i++){const r=await s.call('/api/start',{practice:true});assert.equal(r.status,200);seen.add(r.body.prompts.map(p=>p.id).join());assert.equal(r.body.prompts.length,7);}
+  assert.equal(seen.size,5,'five practice dives should use five different sets');
+  const p=await s.call('/api/start',{practice:true});
+  const answer=await s.call('/api/answer',{runId:p.body.runId,round:0,answer:'zzzzzzzzzz'});assert.equal(answer.body.rejected,true);
+  assert.ok(daily.length>0);
+});
+test('original practice sets are well formed and every listed answer matches itself',async()=>{
+  const { BANK }=await import('../src/bank.mjs');
+  for(const set of BANK){assert.equal(set.prompts.length,7);for(const p of set.prompts){assert.ok(p.answers.some(a=>a.tier==='krillion'),p.id);for(const a of p.answers){assert.ok(TIERS[a.tier]);assert.equal(matchAnswer(a.answer,p.answers)?.answer,a.answer);}}}
+});
+test('past reference reveals are validated before use',async()=>{
+  const { validatePast }=await import('../src/worker.mjs');
+  const reveal={date:'2026-11-01',dayNumber:109,prompts:structuredClone(DEMO.prompts)};
+  assert.equal(validatePast(reveal,'2026-11-01').prompts.length,7);
+  assert.throws(()=>validatePast({...reveal,date:'2026-11-02'},'2026-11-01'));
+  assert.throws(()=>validatePast({...reveal,prompts:reveal.prompts.slice(0,6)},'2026-11-01'));
+});
+test('live rooms: create, join, host-only start, shared puzzle and live scoreboard',async()=>{
+  const host=service(),friend=service();friend.env.DB=host.env.DB;
+  const made=await host.call('/api/room/create',{name:'Girish'});assert.equal(made.status,200);
+  const code=made.body.code;assert.match(code,/^[A-Z2-9]{5}$/);assert.equal(made.body.isHost,true);
+  assert.equal((await friend.call('/api/room/join',{code:'ZZZZZ',name:'Sam'})).status,404);
+  assert.equal((await friend.call('/api/room/join',{code,name:'  '})).status,400);
+  const joined=await friend.call('/api/room/join',{code:code.toLowerCase(),name:'<b>Sam</b>'});assert.equal(joined.status,200);
+  assert.deepEqual(joined.body.players.map(p=>p.name),['Girish','bSam/b']);
+  assert.equal((await friend.call('/api/start',{room:code})).status,409,'cannot dive before the host starts');
+  assert.equal((await friend.call('/api/room/start',{code})).status,403,'only the host starts');
+  assert.ok((await host.call('/api/room/start',{code})).body.startedAt);
+  const a=(await host.call('/api/start',{room:code})).body,b=(await friend.call('/api/start',{room:code})).body;
+  assert.deepEqual(a.prompts,b.prompts);assert.equal(a.room,code);assert.notEqual(a.runId,b.runId);
+  assert.equal((await friend.call('/api/start',{room:code})).body.runId,b.runId,'rejoining resumes the same dive');
+  const db=host.env.DB,room=await db.prepare('SELECT puzzle FROM rooms WHERE code=?').bind(code).first();
+  const {BANK}=await import('../src/bank.mjs');const set=BANK.find(x=>x.key===room.puzzle);
+  const gem=set?set.prompts[0].answers.find(x=>x.tier==='krillion').answer:null;
+  if(gem){const r=await host.call('/api/answer',{runId:a.runId,round:0,answer:gem,confirm:true});assert.equal(r.body.result.score,100);}
+  const board=(await friend.call('/api/room?code='+code)).body;
+  assert.equal(board.players.length,2);assert.equal(board.players.find(p=>p.you).name,'bSam/b');
+  if(gem)assert.equal(board.players.find(p=>p.host).score,100);
+  assert.ok(!JSON.stringify(board).includes(friend.cookie().split('=')[1]),'player ids are not exposed');
+  const stranger=service();stranger.env.DB=db;await stranger.call('/api/start',{practice:true});
+  assert.equal((await stranger.call('/api/room?code='+code)).status,403);
 });

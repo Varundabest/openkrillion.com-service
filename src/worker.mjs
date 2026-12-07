@@ -2,6 +2,7 @@ import { SITE } from './config.mjs';
 import { documents } from './docs.mjs';
 import { homePage, infoPage } from './html.mjs';
 import { DEMO } from './demo.mjs';
+import { BANK } from './bank.mjs';
 import { TIERS, normalize, matchAnswer, etDate, resetAt, ROUND_MS, PREVIEW_MS } from '../public/rules.mjs';
 
 const cache = new Map();
@@ -42,16 +43,79 @@ async function puzzleFor(env, date) {
   }
   return { ...DEMO, date, dayNumber: Math.floor((Date.parse(date) - Date.parse('2026-07-16')) / 86400000) + 1, sample: true };
 }
+// ---- Unlimited practice: original sets plus past reference days ----
+const FIRST_REFERENCE_DAY = '2026-07-16';
+let pastSyncPausedUntil = 0;
+const shiftDate = (date, days) => { const d = new Date(date + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() + days); return d.toISOString().slice(0, 10); };
+async function puzzleByKey(env, key) {
+  if (key?.startsWith('bank:')) return BANK.find(b => b.key === key) || BANK[0];
+  if (cache.has(key)) return cache.get(key);
+  const row = await env.DB.prepare('SELECT content FROM puzzles WHERE date=?').bind(key).first();
+  if (row) { const p = JSON.parse(row.content); cache.set(key, p); return p; }
+  return puzzleFor(env, key);
+}
+const puzzleOf = (env, run) => run.puzzle ? puzzleByKey(env, run.puzzle) : puzzleFor(env, run.date);
+// A finished day's reveal holds its prompts and answer tiers; validate it like a same-day snapshot.
+export function validatePast(reveal, date) {
+  const dayNumber = Number.isInteger(reveal?.dayNumber) ? reveal.dayNumber : Math.floor((Date.parse(date) - Date.parse(FIRST_REFERENCE_DAY)) / 86400000) + 1;
+  const prompts = Array.isArray(reveal?.prompts) ? reveal.prompts.filter(p => typeof p?.id === 'string' && typeof p?.text === 'string').map(({ id, text }) => ({ id, text })) : [];
+  return validateReference({ date, dayNumber, prompts }, reveal, date);
+}
+async function syncPast(env, date) {
+  const r = await fetch(`https://krillion.io/api/reveal?date=${date}`, { signal: AbortSignal.timeout(6000), headers: { 'User-Agent': 'OpenKrillion/1.0 (+https://openkrillion.com/about)' } });
+  if (!r.ok) throw new Error('Reference reveal unavailable');
+  const puzzle = validatePast(await r.json(), date);
+  if (puzzle.prompts.some(p => !p.answers.some(a => a.tier === 'krillion'))) throw new Error('Reference reveal incomplete');
+  await env.DB.prepare('INSERT OR IGNORE INTO puzzles(date,day_number,source,content) VALUES(?,?,?,?)').bind(date, puzzle.dayNumber, puzzle.source, JSON.stringify(puzzle)).run();
+  cache.set(date, puzzle);
+  return puzzle;
+}
+// Picks a practice puzzle the player has not seen recently. Never today's daily, so practice cannot spoil it.
+export async function pickPracticePuzzle(env, player) {
+  const today = etDate();
+  const stored = (await env.DB.prepare("SELECT date FROM puzzles WHERE source LIKE 'Reference%' AND date<?").bind(today).all()).results.map(r => r.date);
+  if (env.REFERENCE_SYNC === 'true' && Date.now() > pastSyncPausedUntil) {
+    const span = Math.floor((Date.parse(today) - Date.parse(FIRST_REFERENCE_DAY)) / 86400000);
+    const have = new Set(stored);
+    for (let attempt = 0; attempt < 3 && span > 0; attempt++) {
+      const date = shiftDate(FIRST_REFERENCE_DAY, Math.floor(Math.random() * span));
+      if (have.has(date)) continue;
+      try { await syncPast(env, date); stored.push(date); } catch (e) { console.warn('Past puzzle sync failed:', e.message); pastSyncPausedUntil = Date.now() + 10 * 60000; }
+      break;
+    }
+  }
+  const pool = [...stored, ...BANK.map(b => b.key)];
+  const recent = new Set((await env.DB.prepare("SELECT puzzle FROM runs WHERE player=? AND mode='practice' AND puzzle IS NOT NULL ORDER BY created_at DESC LIMIT ?").bind(player || '', Math.max(0, pool.length - 1)).all()).results.map(r => r.puzzle));
+  const fresh = pool.filter(k => !recent.has(k));
+  const choices = fresh.length ? fresh : pool;
+  return choices[Math.floor(Math.random() * choices.length)];
+}
+
+// ---- Live rooms with friends ----
+const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789', ROOM_TTL = 12 * 3600000, ROOM_MAX = 12;
+const roomCode = value => typeof value === 'string' && /^[A-Z2-9]{5}$/.test(value.trim().toUpperCase()) ? value.trim().toUpperCase() : null;
+const cleanName = value => String(value ?? '').replace(/[\u0000-\u001f\u007f<>]/g, '').replace(/\s+/g, ' ').trim().slice(0, 16);
+const newRoomCode = () => [...crypto.getRandomValues(new Uint8Array(5))].map(b => ROOM_ALPHABET[b % ROOM_ALPHABET.length]).join('');
+async function roomState(env, code, player) {
+  const room = await env.DB.prepare('SELECT * FROM rooms WHERE code=?').bind(code).first();
+  if (!room) return null;
+  const rows = (await env.DB.prepare('SELECT p.player,p.name,r.next_round AS round,r.completed,(SELECT COALESCE(SUM(a.score),0) FROM answers a WHERE a.run_id=r.id) AS score FROM room_players p LEFT JOIN runs r ON r.room=p.code AND r.player=p.player WHERE p.code=? ORDER BY p.joined_at').bind(code).all()).results;
+  if (!rows.some(r => r.player === player)) return { forbidden: true };
+  return { code, startedAt: room.started_at || null, isHost: room.host === player, expired: Date.now() - room.created_at > ROOM_TTL,
+    players: rows.map(r => ({ name: r.name, host: r.player === room.host, you: r.player === player, started: r.round !== null && r.round !== undefined, round: r.round ?? 0, completed: !!r.completed, score: r.score || 0 })) };
+}
+const playerCookie = (id, url) => `ok_player=${id}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000${url.protocol === 'https:' ? '; Secure' : ''}`;
+
 async function saveSample(env, puzzle) {
   if (puzzle.sample) await env.DB.prepare('INSERT OR IGNORE INTO puzzles(date,day_number,source,content) VALUES(?,?,?,?)').bind(puzzle.date, puzzle.dayNumber, puzzle.source, JSON.stringify(puzzle)).run();
 }
-function promptDTO(puzzle) {
-  return { date: puzzle.date, dayNumber: puzzle.dayNumber, sample: !!puzzle.sample, source: puzzle.source, resetsAt: resetAt(puzzle.date), prompts: puzzle.prompts.map(({ id, text }) => ({ id, text })) };
+function promptDTO(puzzle, date = puzzle.date) {
+  return { date, dayNumber: puzzle.dayNumber, sample: !!puzzle.sample, source: puzzle.source, resetsAt: resetAt(date), prompts: puzzle.prompts.map(({ id, text }) => ({ id, text })) };
 }
 async function state(env, run) {
   const results = (await env.DB.prepare('SELECT round,raw_answer AS rawAnswer,answer,tier,score FROM answers WHERE run_id=? ORDER BY round').bind(run.id).all()).results;
-  const puzzle = await puzzleFor(env, run.date);
-  return { ...promptDTO(puzzle), runId: run.id, mode: run.mode, round: run.next_round, roundStart: run.round_start, pausedAt: run.paused_at || null, serverNow: Date.now(), completed: !!run.completed, results, score: results.reduce((s, r) => s + r.score, 0) };
+  const puzzle = await puzzleOf(env, run);
+  return { ...promptDTO(puzzle, run.date), room: run.room || null, runId: run.id, mode: run.mode, round: run.next_round, roundStart: run.round_start, pausedAt: run.paused_at || null, serverNow: Date.now(), completed: !!run.completed, results, score: results.reduce((s, r) => s + r.score, 0) };
 }
 async function ownRun(env, id, player) {
   if (!/^[a-f0-9-]{36}$/.test(id || '')) return null;
@@ -76,13 +140,20 @@ async function api(request, env, url) {
   if (request.method === 'GET' && path === '/api/review') {
     const run = await ownRun(env, url.searchParams.get('run'), player);
     if (!run?.completed) return fail('Finish your dive before opening the answer sheet.', 403);
-    const puzzle = await puzzleFor(env, run.date);
+    const puzzle = await puzzleOf(env, run);
     const population = (await env.DB.prepare("SELECT r.id,SUM(a.score) AS score FROM runs r JOIN answers a ON a.run_id=r.id WHERE r.date=? AND r.mode='daily' AND r.completed=1 GROUP BY r.id").bind(run.date).all()).results;
     const own = await state(env, run);
     const others = population.filter(p => p.id !== run.id);
     const dist = Array.from({ length: 71 }, () => 0);
     others.forEach(p => dist[Math.min(70, Math.floor(p.score / 10))]++);
     return json({ prompts: puzzle.prompts.map(p => ({ ...p, answers: p.answers.map(a => ({ ...a, score: TIERS[a.tier].score })).sort((a,b) => b.score - a.score || a.answer.localeCompare(b.answer)) })), population: others.length, betterThan: others.length >= 5 ? Math.round(others.filter(p => p.score < own.score).length / others.length * 100) : null, dist });
+  }
+  if (request.method === 'GET' && path === '/api/room') {
+    const code = roomCode(url.searchParams.get('code'));
+    const room = code && player ? await roomState(env, code, player) : null;
+    if (!room) return fail('Room not found.', 404);
+    if (room.forbidden) return fail('Join the room first.', 403);
+    return json(room);
   }
   if (request.method !== 'POST') return fail('Unknown endpoint.', 404);
   if (request.headers.get('Origin') && request.headers.get('Origin') !== url.origin) return fail('Cross-origin requests are not accepted.', 403);
@@ -91,15 +162,61 @@ async function api(request, env, url) {
   let data; try { const raw = await request.text(); if (raw.length > 8000) return fail('Request is too large.', 413); data = JSON.parse(raw); } catch { return fail('Invalid request.'); }
   if (!data || typeof data !== 'object' || Array.isArray(data)) return fail('Invalid request.');
   if (path === '/api/start') {
-    const id = player || crypto.randomUUID(), mode = data.practice === true ? 'practice' : 'daily';
-    const puzzle = await puzzleFor(env, date); await saveSample(env, puzzle);
-    let run = mode === 'daily' ? await env.DB.prepare("SELECT * FROM runs WHERE player=? AND date=? AND mode='daily'").bind(id, date).first() : null;
+    const id = player || crypto.randomUUID();
+    if (data.room !== undefined) {
+      const code = roomCode(data.room), room = code && await env.DB.prepare('SELECT * FROM rooms WHERE code=?').bind(code).first();
+      if (!room || !player) return fail('Room not found.', 404);
+      if (!await env.DB.prepare('SELECT 1 AS ok FROM room_players WHERE code=? AND player=?').bind(code, player).first()) return fail('Join the room first.', 403);
+      if (!room.started_at) return fail('The host has not started the dive yet.', 409);
+      let run = await env.DB.prepare('SELECT * FROM runs WHERE room=? AND player=?').bind(code, player).first();
+      if (!run) {
+        await env.DB.prepare("INSERT OR IGNORE INTO runs(id,player,date,mode,round_start,created_at,puzzle,room) VALUES(?,?,?,'practice',?,?,?,?)").bind(crypto.randomUUID(), player, date, Date.now() + PREVIEW_MS, Date.now(), room.puzzle, code).run();
+        run = await env.DB.prepare('SELECT * FROM runs WHERE room=? AND player=?').bind(code, player).first();
+      }
+      return json(await state(env, run));
+    }
+    const mode = data.practice === true ? 'practice' : 'daily';
+    let run = null, puzzleKey = null;
+    if (mode === 'daily') {
+      await saveSample(env, await puzzleFor(env, date));
+      run = await env.DB.prepare("SELECT * FROM runs WHERE player=? AND date=? AND mode='daily'").bind(id, date).first();
+    } else puzzleKey = await pickPracticePuzzle(env, id);
     if (!run) {
       const rid = crypto.randomUUID();
-      await env.DB.prepare('INSERT OR IGNORE INTO runs(id,player,date,mode,round_start,created_at) VALUES(?,?,?,?,?,?)').bind(rid, id, date, mode, Date.now() + PREVIEW_MS, Date.now()).run();
+      await env.DB.prepare('INSERT OR IGNORE INTO runs(id,player,date,mode,round_start,created_at,puzzle) VALUES(?,?,?,?,?,?,?)').bind(rid, id, date, mode, Date.now() + PREVIEW_MS, Date.now(), puzzleKey).run();
       run = mode === 'daily' ? await env.DB.prepare("SELECT * FROM runs WHERE player=? AND date=? AND mode='daily'").bind(id,date).first() : await ownRun(env,rid,id);
     }
-    return json(await state(env, run), 200, { 'Set-Cookie': `ok_player=${id}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000${url.protocol === 'https:' ? '; Secure' : ''}` });
+    return json(await state(env, run), 200, { 'Set-Cookie': playerCookie(id, url) });
+  }
+  if (path === '/api/room/create' || path === '/api/room/join') {
+    const name = cleanName(data.name);
+    if (!name) return fail('Pick a nickname first.');
+    const id = player || crypto.randomUUID(), now = Date.now();
+    let code;
+    if (path === '/api/room/create') {
+      const puzzle = await pickPracticePuzzle(env, id);
+      for (let i = 0; i < 5 && !code; i++) {
+        const candidate = newRoomCode();
+        const r = await env.DB.prepare('INSERT OR IGNORE INTO rooms(code,host,puzzle,created_at) VALUES(?,?,?,?)').bind(candidate, id, puzzle, now).run();
+        if (r.meta?.changes) code = candidate;
+      }
+      if (!code) return fail('Could not open a room. Try again.', 503);
+    } else {
+      code = roomCode(data.code);
+      const room = code && await env.DB.prepare('SELECT * FROM rooms WHERE code=?').bind(code).first();
+      if (!room || now - room.created_at > ROOM_TTL) return fail('No room with that code. Check it and try again.', 404);
+      const members = (await env.DB.prepare('SELECT player FROM room_players WHERE code=?').bind(code).all()).results;
+      if (!members.some(m => m.player === id) && members.length >= ROOM_MAX) return fail(`This room is full (${ROOM_MAX} divers).`, 409);
+    }
+    await env.DB.prepare('INSERT INTO room_players(code,player,name,joined_at) VALUES(?,?,?,?) ON CONFLICT(code,player) DO UPDATE SET name=excluded.name').bind(code, id, name, now).run();
+    return json(await roomState(env, code, id), 200, { 'Set-Cookie': playerCookie(id, url) });
+  }
+  if (path === '/api/room/start') {
+    const code = roomCode(data.code), room = code && await env.DB.prepare('SELECT * FROM rooms WHERE code=?').bind(code).first();
+    if (!room) return fail('Room not found.', 404);
+    if (room.host !== player) return fail('Only the host can start the dive.', 403);
+    await env.DB.prepare('UPDATE rooms SET started_at=? WHERE code=? AND started_at IS NULL').bind(Date.now(), code).run();
+    return json(await roomState(env, code, player));
   }
   if (path === '/api/pause') {
     const run = await ownRun(env,data.runId,player);
@@ -124,7 +241,7 @@ async function api(request, env, url) {
     if (run.paused_at) return fail('Close the menu to resume your dive.',409);
     if (run.completed || run.round_start === null || data.round !== run.next_round) return json({ state: await state(env, run), alreadyScored: true });
     if (Date.now() < run.round_start && env.LOCAL_DEVELOPMENT !== 'true') return fail('The answer window has not opened yet.',409);
-    const puzzle = await puzzleFor(env,run.date), prompt = puzzle.prompts[run.next_round];
+    const puzzle = await puzzleOf(env,run), prompt = puzzle.prompts[run.next_round];
     const raw = typeof data.answer === 'string' ? data.answer.trim().slice(0,256) : '';
     const late = Date.now() > run.round_start + ROUND_MS;
     // A small network grace period applies only to the client's timed submission.
