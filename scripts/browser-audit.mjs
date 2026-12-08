@@ -1,3 +1,5 @@
+import { BANK } from '../src/bank.mjs';
+import { matchAnswer } from '../public/rules.mjs';
 import { chromium } from 'playwright';
 import { mkdir, writeFile } from 'node:fs/promises';
 import assert from 'node:assert/strict';
@@ -25,16 +27,19 @@ try{
   await page.waitForFunction(()=>JSON.parse(window.render_game_to_text()).phase==='answering');
   await page.waitForTimeout(450);await page.screenshot({path:output+'/desktop-answer.png'});
   await page.locator('#answer').fill('zzzzzzzzzz');await page.locator('#answer').press('Enter');await page.waitForFunction(()=>document.getElementById('answer-status').textContent.includes('no echo'));
-  await page.locator('#answer').fill('mashed');await page.locator('#answer').press('Enter');await page.waitForFunction(()=>document.getElementById('answer-status').textContent.includes('corrects to'));assert.equal(await page.locator('#answer').inputValue(),'Mashed potatoes');
+  const promptText=(await page.locator('#prompt-text').textContent()).trim(),bankPrompt=BANK.flatMap(set=>set.prompts).find(p=>p.text===promptText);
+  assert.ok(bankPrompt,'audit needs a prompt from the original sets: '+promptText);
+  const typo=bankPrompt.answers.map(a=>({a,t:a.answer.slice(0,-2)+a.answer.slice(-1)})).find(x=>x.a.answer.length>=7&&matchAnswer(x.t,bankPrompt.answers)?.correction);
+  await page.locator('#answer').fill(typo.t);await page.locator('#answer').press('Enter');await page.waitForFunction(()=>document.getElementById('answer-status').textContent.includes('corrects to'));assert.equal(await page.locator('#answer').inputValue(),typo.a.answer);
   await page.locator('#answer').press('Enter');await page.waitForFunction(()=>JSON.parse(window.render_game_to_text()).phase==='landed',{timeout:15000});
   await page.waitForTimeout(1000);await page.screenshot({path:output+'/desktop-landing.png'});
-  const answers=['Mara','Bob Pettit','Yttrium','Ghost station','France','Great Lakes Avengers'];
-  for(let i=0;i<answers.length;i++){
+  const answerFor=async target=>{const text=(await target.locator('#prompt-text').textContent()).trim();const p=BANK.flatMap(set=>set.prompts).find(x=>x.text===text);assert.ok(p,'audit needs a prompt from the original sets: '+text);return p.answers.find(a=>a.tier==='krillion').answer;};
+  for(let i=0;i<6;i++){
     await page.locator('#next-btn').click();await page.waitForFunction(()=>JSON.parse(window.render_game_to_text()).phase==='preview');
     if(local)await page.evaluate(()=>window.advanceTime(3100));else await page.waitForTimeout(3200);
     await page.waitForFunction(()=>JSON.parse(window.render_game_to_text()).phase==='answering');
     if(i===0){await page.locator('#menu-btn').click();await page.waitForFunction(()=>JSON.parse(window.render_game_to_text()).paused);await page.waitForTimeout(120);await page.getByRole('button',{name:'Close menu',exact:true}).click();await page.waitForFunction(()=>!JSON.parse(window.render_game_to_text()).paused);}
-    if(i===5&&local){await page.locator('#answer').fill('');await page.evaluate(()=>window.advanceTime(26000));}else{await page.locator('#answer').fill(answers[i]);await page.locator('#answer').press('Enter');}
+    if(i===5&&local){await page.locator('#answer').fill('');await page.evaluate(()=>window.advanceTime(26000));}else{await page.locator('#answer').fill(await answerFor(page));await page.locator('#answer').press('Enter');const pending=page.locator('#answer-status button');if(await pending.count())await pending.first().click();}
     await page.waitForFunction(()=>JSON.parse(window.render_game_to_text()).phase==='landed',{timeout:20000});
   }
   await page.locator('#next-btn').click();await page.waitForFunction(()=>JSON.parse(window.render_game_to_text()).phase==='done',{timeout:20000});await page.waitForFunction(()=>!document.getElementById('distribution').textContent.includes('Sounding'));

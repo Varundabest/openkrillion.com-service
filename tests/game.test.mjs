@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { readFileSync, readdirSync } from 'node:fs';
-import worker, { validateReference } from '../src/worker.mjs';
+import worker, { validateReference, dailySet } from '../src/worker.mjs';
 import { DEMO } from '../src/demo.mjs';
 import { SITE } from '../src/config.mjs';
 import { documents, aiLinks } from '../src/docs.mjs';
@@ -48,10 +48,12 @@ test('reference import validates date, question identity and tier whitelist',()=
 });
 test('seven rounds are scored on server; retries cannot duplicate points; other browsers cannot read the run',async()=>{
   const s=service();let{body:game}=await s.call('/api/start',{});const id=game.runId;
-  const correction=await s.call('/api/answer',{runId:id,round:0,answer:'mashed'});assert.equal(correction.body.correction,'Mashed potatoes');
+  const first=dailySet(etDate()).prompts[0].answers,typo=first.map(a=>({a,t:a.answer.slice(0,-2)+a.answer.slice(-1)})).find(x=>x.a.answer.length>=7&&matchAnswer(x.t,first)?.correction);
+  assert.ok(typo,'today has a typo-correctable answer');
+  const correction=await s.call('/api/answer',{runId:id,round:0,answer:typo.t});assert.equal(correction.body.correction,typo.a.answer);
   const rejected=await s.call('/api/answer',{runId:id,round:0,answer:'zzzzzzzzzz'});assert.equal(rejected.body.rejected,true);
   for(let i=0;i<7;i++){
-    const answer=DEMO.prompts[i].answers.find(a=>a.tier==='krillion').answer;
+    const answer=dailySet(etDate()).prompts[i].answers.find(a=>a.tier==='krillion').answer;
     const result=await s.call('/api/answer',{runId:id,round:i,answer,confirm:true,score:99999});assert.equal(result.status,200);assert.equal(result.body.result.score,TIERS.krillion.score);game=result.body.state;
     const duplicate=await s.call('/api/answer',{runId:id,round:i,answer});assert.equal(duplicate.body.alreadyScored,true);assert.equal(duplicate.body.state.results.length,i+1);
     if(i<6){const n=await s.call('/api/next',{runId:id});assert.equal(n.body.round,i+1);}
@@ -100,7 +102,7 @@ test('public docs GET and HEAD are readable UTF-8 and not SPA HTML',async()=>{
 test('practice dives rotate through unseen puzzle sets and never reuse the daily puzzle',async()=>{
   const s=service(),seen=new Set();
   const daily=(await s.call('/api/start',{})).body.prompts.map(p=>p.id).join();
-  for(let i=0;i<5;i++){const r=await s.call('/api/start',{practice:true});assert.equal(r.status,200);seen.add(r.body.prompts.map(p=>p.id).join());assert.equal(r.body.prompts.length,7);}
+  for(let i=0;i<5;i++){const r=await s.call('/api/start',{practice:true});assert.equal(r.status,200);const ids=r.body.prompts.map(p=>p.id).join();assert.notEqual(ids,daily,'practice never repeats the daily set');seen.add(ids);assert.equal(r.body.prompts.length,7);}
   assert.equal(seen.size,5,'five practice dives should use five different sets');
   const p=await s.call('/api/start',{practice:true});
   const answer=await s.call('/api/answer',{runId:p.body.runId,round:0,answer:'zzzzzzzzzz'});assert.equal(answer.body.rejected,true);
@@ -150,4 +152,11 @@ test('a failed reference sync falls back to the sample and retries without swapp
     const t=await s.call('/api/today');assert.equal(t.body.sample,true);assert.ok(calls>=1);
     const before=calls;await s.call('/api/today');assert.equal(calls,before,'retries are paused after a failure');
   }finally{globalThis.fetch=realFetch;}
+});
+
+test('without a reference puzzle the daily set changes every day and cycles through every original set',async()=>{
+  const { BANK }=await import('../src/bank.mjs');const keys=new Set();
+  for(let i=0;i<BANK.length;i++){const d=new Date(Date.UTC(2026,11,9+i)).toISOString().slice(0,10),a=dailySet(d),b=dailySet(new Date(Date.UTC(2026,11,10+i)).toISOString().slice(0,10));assert.notEqual(a.key,b.key);assert.equal(a.prompts.length,7);keys.add(a.key);}
+  assert.equal(keys.size,BANK.length);
+  assert.equal(dailySet('2026-12-09').dayNumber,147);
 });

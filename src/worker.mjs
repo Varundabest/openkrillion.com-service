@@ -1,7 +1,6 @@
 import { SITE } from './config.mjs';
 import { documents } from './docs.mjs';
 import { homePage, infoPage } from './html.mjs';
-import { DEMO } from './demo.mjs';
 import { BANK } from './bank.mjs';
 import { TIERS, normalize, matchAnswer, etDate, resetAt, ROUND_MS, PREVIEW_MS } from '../public/rules.mjs';
 
@@ -55,7 +54,13 @@ async function puzzleFor(env, date) {
     }
   }
   if (stored) { cache.set(date, stored); return stored; }
-  return { ...DEMO, date, dayNumber: Math.floor((Date.parse(date) - Date.parse('2026-07-16')) / 86400000) + 1, sample: true };
+  return dailySet(date);
+}
+// Without a reference puzzle, each day gets the next original set, so the daily changes every day.
+export function dailySet(date) {
+  const dayNumber = Math.floor((Date.parse(date) - Date.parse('2026-07-16')) / 86400000) + 1;
+  const set = BANK[((dayNumber % BANK.length) + BANK.length) % BANK.length];
+  return { key: set.key, prompts: set.prompts, date, dayNumber, sample: true, source: 'OpenKrillion daily set' };
 }
 // ---- Unlimited practice: original sets plus past reference days ----
 const FIRST_REFERENCE_DAY = '2026-07-16';
@@ -98,7 +103,8 @@ export async function pickPracticePuzzle(env, player) {
       break;
     }
   }
-  const pool = [...stored, ...BANK.map(b => b.key)];
+  const daily = await puzzleFor(env, today), dailyKey = daily.key || (daily.sample ? 'bank:0' : null);
+  const pool = [...stored, ...BANK.map(b => b.key)].filter(k => k !== dailyKey);
   const recent = new Set((await env.DB.prepare("SELECT puzzle FROM runs WHERE player=? AND mode='practice' AND puzzle IS NOT NULL ORDER BY created_at DESC LIMIT ?").bind(player || '', Math.max(0, pool.length - 1)).all()).results.map(r => r.puzzle));
   const fresh = pool.filter(k => !recent.has(k));
   const choices = fresh.length ? fresh : pool;

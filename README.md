@@ -75,7 +75,8 @@ Optional environment variables are the same as on Cloudflare (`REFERENCE_SYNC`, 
 
 ## Fork additions: unlimited practice and live rooms
 
-- **Unlimited practice.** Each practice dive picks a 7-prompt set you haven't played recently: four original sets in `src/bank.mjs` plus the sample set, and, when `REFERENCE_SYNC=true`, past days fetched from the reference reveal and cached in the database (one fetch per new day, paused for 10 minutes after a failure). Practice never uses today's daily puzzle.
+- **Daily rotation.** When no reference puzzle is available, each day uses the next original set (`dailySet` in `src/worker.mjs`), so the daily changes every day and cycles through all 15 sets.
+- **Unlimited practice.** Each practice dive picks a 7-prompt set you haven't played recently, never today's daily: fourteen original sets in `src/bank.mjs` plus the sample set, and, when `REFERENCE_SYNC=true`, past days fetched from the reference reveal and cached in the database (one fetch per new day, paused for 10 minutes after a failure). Practice never uses today's daily puzzle.
 - **Dive with friends.** `FRIENDS ⚑` on the home screen (or the menu) creates a room with a 5-character code or joins one; invite links look like `/?room=CODE`. Everyone in the room gets the same prompts once the host starts, and a live scoreboard follows each diver (desktop: top left; phone: bottom strip; results page: live standings). Rooms hold up to 12 divers and stay open for 12 hours. API: `POST /api/room/create`, `POST /api/room/join`, `POST /api/room/start`, `GET /api/room?code=`, and `POST /api/start` with `{"room": CODE}`.
 
 ## Validation

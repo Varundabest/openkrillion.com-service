@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { DEMO } from '../src/demo.mjs';
+import { dailySet } from '../src/worker.mjs';
+import { etDate } from '../public/rules.mjs';
 import { TIERS } from '../public/rules.mjs';
 
 const dir = mkdtempSync(path.join(tmpdir(), 'ok-vercel-'));
@@ -28,7 +29,7 @@ test('Vercel entry point runs a full seven-round dive on libSQL with migrations 
   let { body: game } = await call('/api/start', {});
   assert.match(cookie, /ok_player=/);
   for (let i = 0; i < 7; i++) {
-    const answer = DEMO.prompts[i].answers.find(a => a.tier === 'krillion').answer;
+    const answer = dailySet(etDate()).prompts[i].answers.find(a => a.tier === 'krillion').answer;
     const r = await call('/api/answer', { runId: game.runId, round: i, answer, confirm: true });
     assert.equal(r.status, 200); assert.equal(r.body.result.score, TIERS.krillion.score);
     const dup = await call('/api/answer', { runId: game.runId, round: i, answer });
