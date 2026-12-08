@@ -142,3 +142,12 @@ test('live rooms: create, join, host-only start, shared puzzle and live scoreboa
   const stranger=service();stranger.env.DB=db;await stranger.call('/api/start',{practice:true});
   assert.equal((await stranger.call('/api/room?code='+code)).status,403);
 });
+test('a failed reference sync falls back to the sample and retries without swapping prompts mid-dive',async()=>{
+  const realFetch=globalThis.fetch;let calls=0;
+  globalThis.fetch=async()=>{calls++;return new Response('blocked',{status:403,headers:{'cf-mitigated':'challenge','content-type':'text/html'}});};
+  try{
+    const s=service();s.env.REFERENCE_SYNC='true';
+    const t=await s.call('/api/today');assert.equal(t.body.sample,true);assert.ok(calls>=1);
+    const before=calls;await s.call('/api/today');assert.equal(calls,before,'retries are paused after a failure');
+  }finally{globalThis.fetch=realFetch;}
+});

@@ -27,20 +27,34 @@ export async function syncPuzzle(env, date = etDate()) {
     fetch('https://krillion.io/api/today', { signal: AbortSignal.timeout(12000), headers: { 'User-Agent': 'OpenKrillion/1.0 (+https://openkrillion.com/about)' } }),
     fetch(`https://krillion.io/api/reveal?date=${date}`, { signal: AbortSignal.timeout(12000), headers: { 'User-Agent': 'OpenKrillion/1.0 (+https://openkrillion.com/about)' } }),
   ]);
-  if (!t.ok || !r.ok) throw new Error('Reference service unavailable');
+  if (!t.ok || !r.ok) {
+    const why = res => `${res.status}${res.headers.get('cf-mitigated') ? ' (' + res.headers.get('cf-mitigated') + ')' : ''} ${res.headers.get('content-type') || ''}`.trim();
+    throw new Error(`Reference service unavailable: today ${why(t)}, reveal ${why(r)}`);
+  }
   const puzzle = validateReference(await t.json(), await r.json(), date);
   await env.DB.prepare('INSERT INTO puzzles(date,day_number,source,content) VALUES(?,?,?,?) ON CONFLICT(date) DO UPDATE SET day_number=excluded.day_number, source=excluded.source, content=excluded.content, updated_at=CURRENT_TIMESTAMP').bind(date, puzzle.dayNumber, puzzle.source, JSON.stringify(puzzle)).run();
   if (env.BUCKET) await env.BUCKET.put(`puzzles/${date}.json`, JSON.stringify(puzzle), { httpMetadata: { contentType: 'application/json' } });
   cache.set(date, puzzle);
   return puzzle;
 }
+let syncRetryAt = 0;
+// Today's reference puzzle is fetched on demand. After a failure the sample stands in and
+// the sync is retried at most every 5 minutes, replacing the sample only while nobody has
+// started today's daily dive on it (so no one's prompts change mid-dive).
 async function puzzleFor(env, date) {
-  if (cache.has(date)) return cache.get(date);
+  const cached = cache.get(date);
+  if (cached && !(cached.sample && date === etDate() && env.REFERENCE_SYNC === 'true' && Date.now() > syncRetryAt)) return cached;
   const row = await env.DB.prepare('SELECT content FROM puzzles WHERE date=?').bind(date).first();
-  if (row) { const p = JSON.parse(row.content); cache.set(date, p); return p; }
-  if (env.REFERENCE_SYNC === 'true' && date === etDate()) {
-    try { return await syncPuzzle(env, date); } catch (e) { console.warn('Puzzle synchronization failed:', e.message); }
+  const stored = row ? JSON.parse(row.content) : null;
+  if (stored && !stored.sample) { cache.set(date, stored); return stored; }
+  if (env.REFERENCE_SYNC === 'true' && date === etDate() && Date.now() > syncRetryAt) {
+    const started = stored && await env.DB.prepare("SELECT 1 AS n FROM runs WHERE date=? AND mode='daily' LIMIT 1").bind(date).first();
+    if (!started) {
+      try { return await syncPuzzle(env, date); }
+      catch (e) { syncRetryAt = Date.now() + 5 * 60000; console.warn('Puzzle synchronization failed:', e.message); }
+    }
   }
+  if (stored) { cache.set(date, stored); return stored; }
   return { ...DEMO, date, dayNumber: Math.floor((Date.parse(date) - Date.parse('2026-07-16')) / 86400000) + 1, sample: true };
 }
 // ---- Unlimited practice: original sets plus past reference days ----
@@ -63,7 +77,7 @@ export function validatePast(reveal, date) {
 }
 async function syncPast(env, date) {
   const r = await fetch(`https://krillion.io/api/reveal?date=${date}`, { signal: AbortSignal.timeout(6000), headers: { 'User-Agent': 'OpenKrillion/1.0 (+https://openkrillion.com/about)' } });
-  if (!r.ok) throw new Error('Reference reveal unavailable');
+  if (!r.ok) throw new Error(`Reference reveal unavailable: ${r.status}${r.headers.get('cf-mitigated') ? ' (' + r.headers.get('cf-mitigated') + ')' : ''} ${r.headers.get('content-type') || ''}`);
   const puzzle = validatePast(await r.json(), date);
   if (puzzle.prompts.some(p => !p.answers.some(a => a.tier === 'krillion'))) throw new Error('Reference reveal incomplete');
   await env.DB.prepare('INSERT OR IGNORE INTO puzzles(date,day_number,source,content) VALUES(?,?,?,?)').bind(date, puzzle.dayNumber, puzzle.source, JSON.stringify(puzzle)).run();

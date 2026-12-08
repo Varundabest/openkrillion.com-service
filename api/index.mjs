@@ -14,6 +14,12 @@ async function handle(request) {
     return Response.json({ error: 'The game database is not connected. Add a Turso database to this Vercel project (Storage tab) and redeploy.' }, { status: 503, headers: { 'Cache-Control': 'no-store' } });
   }
   const env = { REFERENCE_SYNC: 'false', LOCAL_DEVELOPMENT: 'false', ...process.env, DB, ASSETS: notFound };
+  // Daily Vercel cron (vercel.json): load today's puzzle so the reference sync runs just after midnight Eastern.
+  if (url.pathname === '/api/cron') {
+    if (process.env.CRON_SECRET && request.headers.get('Authorization') !== `Bearer ${process.env.CRON_SECRET}`) return new Response('Not found.', { status: 404 });
+    const today = await (await worker.fetch(new Request(new URL('/api/today', url)), env, { waitUntil() {} })).json();
+    return Response.json({ date: today.date, synced: !today.sample, source: today.source }, { headers: { 'Cache-Control': 'no-store' } });
+  }
   return worker.fetch(request, env, { waitUntil() {} });
 }
 
